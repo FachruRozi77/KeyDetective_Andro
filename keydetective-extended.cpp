@@ -50,6 +50,10 @@ SOFTWARE.*/
 
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#include <sys/ioctl.h>
 #endif
 
 #include "p2pkh_decoder.h"
@@ -398,53 +402,86 @@ static void printStats(int nCPU,
                        bool randomJumpMode,
                        unsigned long long randomJumpsTotal)
 {
-    const int lines = 10 + (showCand ? 1 : 0) + (showJump ? 1 : 0) + (randomJumpMode ? 1 : 0);
+    // ---- build every row first --------------------------------------------
+    std::vector<std::string> rows;
+    rows.push_back("================= PASS 8891689 version =================");
+    rows.push_back("Target Address: " + addr);
+    rows.push_back("Hash160       : " + hashHex);
+    rows.push_back("CPU Threads   : " + std::to_string(nCPU));
+    {
+        std::ostringstream o;
+        o << "Mkeys/s       : " << std::fixed << std::setprecision(2) << mks;
+        rows.push_back(o.str());
+    }
+    rows.push_back("Total Checked : " + std::to_string(checked));
+    rows.push_back("Elapsed Time  : " + formatElapsedTime(elapsed));
+    rows.push_back("Range         : " + range);
+    {
+        std::ostringstream o;
+        o << "Progress      : " << std::fixed << std::setprecision(4) << prog << " %";
+        if (randomJumpMode) o << " (Random Mode)";
+        rows.push_back(o.str());
+    }
+    rows.push_back("Progress Save : " + std::to_string(saves));
+    if (showCand)       rows.push_back("Candidates    : " + std::to_string(candCnt));
+    if (showJump)       rows.push_back("Jumps (-j)    : " + std::to_string(jumpCnt));
+    if (randomJumpMode) rows.push_back("Random Jumps  : " + std::to_string(randomJumpsTotal));
+
+    const int lines = static_cast<int>(rows.size());
     static bool first = true;
 
 #ifdef _WIN32
     static HANDLE hConsole = NULL;
     static COORD startCursorPos;
-#endif
-
+    const bool isTty = _isatty(_fileno(stdout)) != 0;
     if (first) {
-#ifdef _WIN32
-        
         hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
         CONSOLE_SCREEN_BUFFER_INFO csbi;
         GetConsoleScreenBufferInfo(hConsole, &csbi);
         startCursorPos = csbi.dwCursorPosition;
-#endif
         first = false;
     } else {
-#ifdef _WIN32
-        
         SetConsoleCursorPosition(hConsole, startCursorPos);
+    }
+    std::ostringstream frame;
+    for (const auto& r : rows) frame << r << "\n";
+    std::cout << frame.str() << std::flush;
+    (void)isTty;
 #else
-        
-        std::cout << "\033[" << lines << "A";
+    // Not a terminal (pipe / file): no escape codes, one compact line per update.
+    if (!isatty(STDOUT_FILENO)) {
+        std::ostringstream o;
+        o << "[" << formatElapsedTime(elapsed) << "] "
+          << std::fixed << std::setprecision(2) << mks << " Mkeys/s | checked "
+          << checked << " | " << std::setprecision(4) << prog << " %\n";
+        std::cout << o.str() << std::flush;
+        return;
+    }
+
+    // Terminal width: a row longer than the terminal wraps onto a 2nd screen
+    // line, so "move up N lines" lands in the wrong place and every redraw
+    // stacks on top of the previous one. Truncate rows to fit.
+    size_t cols = 80;
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 1) cols = ws.ws_col;
+    const size_t maxw = cols - 1;
+
+    std::string frame;
+    if (first) {
+        first = false;
+    } else {
+        frame += "\033[" + std::to_string(lines) + "A";   // back to first row
+    }
+    frame += "\033[?7l";                                   // autowrap off while drawing
+    for (const auto& r : rows) {
+        frame += "\r\033[2K";                              // column 0, erase whole line
+        frame += (r.size() > maxw) ? r.substr(0, maxw) : r;
+        frame += "\n";
+    }
+    frame += "\033[?7h";                                   // autowrap back on
+    // single write: no interleaving with other threads / stderr mid-frame
+    std::cout << frame << std::flush;
 #endif
-    }
-
-    std::cout << "================= PASS 8891689 version =================\n"
-              << "Target Address: " << addr << "\n"
-              << "Hash160       : " << hashHex << "\n"
-              << "CPU Threads   : " << nCPU << "\n"
-              << "Mkeys/s       : " << std::fixed << std::setprecision(2) << mks << "\n"
-              << "Total Checked : " << checked << "\n"
-              << "Elapsed Time  : " << formatElapsedTime(elapsed) << "\n"
-              << "Range         : " << range << "\n";
-
-    std::cout << "Progress      : " << std::fixed << std::setprecision(4) << prog << " %";
-    if (randomJumpMode) {
-        std::cout << " (Random Mode)";
-    }
-    std::cout << "\n";
-
-    std::cout << "Progress Save : " << saves << "\n";
-    if (showCand) std::cout << "Candidates    : " << candCnt << "\n";
-    if (showJump) std::cout << "Jumps (-j)    : " << jumpCnt << "\n";
-    if (randomJumpMode) std::cout << "Random Jumps  : " << randomJumpsTotal << "\n";
-    std::cout << std::flush;
 }
 
 
