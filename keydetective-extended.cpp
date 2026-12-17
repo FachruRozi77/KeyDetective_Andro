@@ -47,6 +47,7 @@ SOFTWARE.*/
 #include <unordered_set>
 #include <cctype>
 #include <atomic>
+#include <cstdio>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -73,6 +74,7 @@ SOFTWARE.*/
 #define KD_TEST_BASE_KEY 1
 #endif
 
+static constexpr unsigned long KD_FIXED_SEED = 1421280000UL;   // fixed static seed for the Mersenne Twister
 static constexpr int    POINTS_BATCH_SIZE       = 256;
 static constexpr int    HASH_BATCH_SIZE         = 8;
 static constexpr double STATUS_INTERVAL_SEC     = 0.1;
@@ -369,10 +371,11 @@ static void printUsage(const char* prog)
              <<" -a <Base58_P2PKH> -r <START:END>"
              <<" [-p <HEXLEN>] [-j <JUMP>] [-s]"
              <<" [-t <THREADS>] [--public-deny <HEXLEN>] [-R <M_COUNT>]"
-             <<" [-c <PREFIX_LEN>] [-x <MAX_RUN>]\n"
-             <<"Random-prefix mode: picks PREFIX_LEN random hex chars (-c, default 11) inside the\n"
-             <<"-r range, scans <prefix>000.. : <prefix>fff.., records the prefix in <start>-<end>.txt.\n"
-             <<"-x: reject prefixes with MAX_RUN or more identical chars in a row (default 4, 0 = off).\n"
+             <<" [-x <MAX_RUN>]\n"
+             <<"Random-start mode: draws a full random hex number (CSPRNG) inside the -r range,\n"
+             <<"scans 80,000,000 keys forward from it, then draws a new number if nothing was found.\n"
+             <<"-x: reject generated numbers with MAX_RUN or more identical hex chars in a row (default 3, 0 = off).\n"
+             <<"-k: keys scanned forward from each generated number (default 80000000).\n"
              <<"-R: Randomly jump after M_COUNT million keys. E.g., -R 1 for 1 million.\n";
 }
 
@@ -486,11 +489,11 @@ static void printStats(int nCPU,
 
 
 // ---------------------------------------------------------------------------
-//  Random-prefix mode helpers
+//  Random-start mode helpers
 // ---------------------------------------------------------------------------
-static constexpr size_t DEFAULT_PREFIX_LEN = 11;         // default for -c  (random hex chars per sub-range)
-static constexpr int    DEFAULT_MAX_RUN    = 4;          // default for -x  (reject prefixes with >= N equal chars in a row)
-static constexpr unsigned long long MAX_REJECTS = 10000000ULL; // give up if the prefix space looks exhausted
+static constexpr int    DEFAULT_MAX_RUN    = 3;          // default for -x  (reject numbers with >= N equal hex chars in a row)
+static constexpr unsigned long long MAX_REJECTS = 10000000ULL; // give up if -x rejects (almost) everything
+static constexpr unsigned long long DEFAULT_SCAN_KEYS = 80000000ULL; // default for -k (keys scanned forward from each generated number)
 
 static inline std::string toLowerStr(std::string s)
 {
@@ -509,74 +512,157 @@ static inline bool hasRepeatRun(const std::string& s, int n)
     return (n <= 1 && !s.empty());
 }
 
-// "<start>-<end>.txt" : one used prefix per line. Loaded once into a hash set,
-// and only the newly appended bytes are re-read on refresh() (so a second
-// instance writing to the same file is noticed).
-class UsedPrefixFile {
-public:
-    explicit UsedPrefixFile(std::string p) : path_(std::move(p)) { refresh(); }
+// ---- CSPRNG ----------------------------------------------------------------
+// OS-provided cryptographically secure randomness only. There is deliberately
+// NO fallback to a weaker generator: if the OS source fails, the program stops.
+#ifdef _WIN32
+extern "C" BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG length);   // RtlGenRandom (advapi32)
+#endif
 
-    void refresh()
-    {
-        std::ifstream in(path_, std::ios::binary);
-        if (!in) return;
-        in.seekg(0, std::ios::end);
-        std::streamoff size = in.tellg();
-        if (size <= pos_) return;
-        in.seekg(pos_);
-        std::string buf((size_t)(size - pos_), '\0');
-        in.read(&buf[0], (std::streamsize)buf.size());
-        buf.resize((size_t)in.gcount());
-        pos_ += (std::streamoff)buf.size();
-        needNewline_ = !buf.empty() && buf.back() != '\n';
+static void csprngFill(uint8_t* buf, size_t n)
+{
+#ifdef _WIN32
+    if (!SystemFunction036(buf, (ULONG)n)) {
+        std::cerr << "CSPRNG failure (RtlGenRandom)\n"; std::exit(1);
+    }
+#else
+    static FILE* f = std::fopen("/dev/urandom", "rb");
+    if (!f) { std::cerr << "Cannot open /dev/urandom\n"; std::exit(1); }
+    if (std::fread(buf, 1, n, f) != n) {
+        std::cerr << "Cannot read /dev/urandom\n"; std::exit(1);
+    }
+#endif
+}
 
-        std::istringstream iss(buf);
-        std::string line;
-        while (std::getline(iss, line)) {
-            size_t a = line.find_first_not_of(" \t\r");
-            if (a == std::string::npos) continue;
-            size_t b = line.find_last_not_of(" \t\r");
-            used_.insert(toLowerStr(line.substr(a, b - a + 1)));
+// Uniform random Int in [lo, hi] (inclusive). Rejection sampling on the exact
+// bit length of (hi - lo), so there is no modulo bias.
+static Int randomInRange(const Int& lo, const Int& hi)
+{
+    Int span; span.Sub((Int*)&hi, (Int*)&lo);          // hi - lo
+    const int bits = span.GetBitLength();
+    Int r; r.SetInt32(0);
+    if (bits > 0) {
+        const int nbytes = (bits + 7) / 8;              // <= 32
+        const int extra  = nbytes * 8 - bits;           // top bits to clear
+        for (;;) {
+            alignas(8) uint8_t buf[32];
+            std::memset(buf, 0, sizeof(buf));
+            csprngFill(buf + (32 - nbytes), (size_t)nbytes);
+            buf[32 - nbytes] &= (uint8_t)(0xFFu >> extra);
+            r.Set32Bytes(buf);                          // big-endian 32 bytes
+            if (!r.IsGreater(&span)) break;
         }
     }
+    Int out; out.Set((Int*)&lo); out.Add(&r);
+    return out;
+}
 
-    bool contains(const std::string& s) const { return used_.count(s) != 0; }
-    size_t size() const { return used_.size(); }
-
-    // Appends at the end of the file (after the last non-empty line).
-    bool add(const std::string& s)
-    {
-        std::ofstream out(path_, std::ios::app | std::ios::binary);
-        if (!out) return false;
-        if (needNewline_) out << '\n';
-        out << s << '\n';
-        out.flush();
-        if (!out) return false;
-        needNewline_ = false;
-        used_.insert(s);
-        return true;
-    }
-
-private:
-    std::string path_;
-    std::unordered_set<std::string> used_;
-    std::streamoff pos_ = 0;
-    bool needNewline_   = false;
-};
-
-// Random prefixLen-char hex string in [prefixLo, prefixHi], using the
-// project's own generator (Int::Rand / rseed).
-static std::string randomPrefix(const Int& prefixLo, const Int& prefixHi, Int& span, size_t prefixLen)
+// lower-case hex of v, left-padded with zeros to `width` characters
+static std::string hexPadded(const Int& v, size_t width)
 {
-    for (;;) {
-        Int off; off.Rand(&span);
-        Int cand; cand.Set((Int*)&prefixLo);
-        cand.Add(&off);
-        if (intGreater(cand, prefixHi)) continue;   // guard in case Rand is inclusive
-        std::string h = toLowerStr(intToHex(cand));
-        if (h.size() < prefixLen) h.insert(0, prefixLen - h.size(), '0');
-        return h;
+    std::string h = toLowerStr(intToHex(v));
+    if (h.size() < width) h.insert(0, width - h.size(), '0');
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+//  Scanned-range bookkeeping ("<rangestart>-<rangeend>_scanned.txt")
+//
+//  NOTE on the file name: the user's own request used a colon
+//  ("startrange:endrange.txt"), but ':' is not a legal character in a
+//  filename on Windows (NTFS/FAT reserve it for drive letters), and this
+//  codebase is built with MinGW. The file below uses '-' as the separator
+//  in the NAME, while each LINE inside the file still records one range as
+//  "starthex:endhex" exactly as requested, since ':' is fine inside file
+//  content.
+// ---------------------------------------------------------------------------
+struct HexRange { Int lo, hi; };
+
+static inline bool intEQ(const Int& a,const Int& b){ return !intGreater(a,b) && !intGreater(b,a); }
+static inline bool intGE(const Int& a,const Int& b){ return !intGreater(b,a); }   // a >= b
+static inline bool intLE(const Int& a,const Int& b){ return !intGreater(a,b); }   // a <= b
+
+static std::string scannedRangesFilePath(const std::string& outerStart,const std::string& outerEnd)
+{
+    return toLowerStr(outerStart)+"-"+toLowerStr(outerEnd)+"_scanned.txt";
+}
+
+// One line per previously-scanned, nothing-found range: "starthex:endhex".
+// Malformed lines are skipped rather than aborting the whole file.
+static std::vector<HexRange> loadScannedRanges(const std::string& path)
+{
+    std::vector<HexRange> out;
+    std::ifstream ifs(path);
+    if(!ifs) return out;   // no file yet -> nothing scanned yet
+    std::string line;
+    while(std::getline(ifs,line)){
+        size_t pos=line.find(':');
+        if(pos==std::string::npos) continue;
+        std::string a=line.substr(0,pos), b=line.substr(pos+1);
+        if(a.empty()||b.empty()) continue;
+        HexRange r;
+        r.lo=hexToInt(toLowerStr(a));
+        r.hi=hexToInt(toLowerStr(b));
+        if(intGreater(r.lo,r.hi)) std::swap(r.lo,r.hi);
+        out.push_back(r);
     }
+    return out;
+}
+
+// Append one finished, nothing-found range to the file (flushed immediately,
+// so a later crash / Ctrl-C does not lose ranges already fully checked).
+static void appendScannedRange(const std::string& path,const std::string& startHex,const std::string& endHex)
+{
+    std::ofstream ofs(path, std::ios::app);
+    if(ofs) ofs<<startHex<<":"<<endHex<<"\n";
+    else std::cerr<<"\nCannot open "<<path<<" for writing!\n";
+}
+
+// Carefully compute the part of [cand.lo, cand.hi] NOT already covered by
+// `covered` (which may itself contain overlapping/adjacent entries from
+// separate runs). Returns the uncovered pieces, in increasing order, each
+// clipped to exactly [cand.lo, cand.hi].
+static std::vector<HexRange> subtractCovered(const HexRange& cand, std::vector<HexRange> covered)
+{
+    // keep only entries that actually touch the candidate range
+    std::vector<HexRange> rel;
+    for(const auto& c: covered){
+        if(intGE(c.hi,cand.lo) && intLE(c.lo,cand.hi)) rel.push_back(c);
+    }
+    std::sort(rel.begin(), rel.end(), [](const HexRange& a,const HexRange& b){
+        return intGreater(b.lo,a.lo);   // a.lo < b.lo
+    });
+
+    // merge overlapping / adjacent covered entries so the walk below is a
+    // single clean pass (adjacent meaning next.lo <= cur.hi+1)
+    std::vector<HexRange> merged;
+    for(const auto& c: rel){
+        if(!merged.empty()){
+            Int curHiPlus1; curHiPlus1.Set(&merged.back().hi); curHiPlus1.AddOne();
+            if(intLE(c.lo, curHiPlus1)){
+                if(intGreater(c.hi, merged.back().hi)) merged.back().hi = c.hi;
+                continue;
+            }
+        }
+        merged.push_back(c);
+    }
+
+    std::vector<HexRange> gaps;
+    Int cursor; cursor.Set((Int*)&cand.lo);
+    for(const auto& m: merged){
+        Int clipLo = intGreater(m.lo,cand.lo) ? m.lo : cand.lo;
+        Int clipHi = intGreater(cand.hi,m.hi) ? m.hi : cand.hi;
+        if(intGreater(clipLo,cursor)){
+            Int gapHi; gapHi.Set(&clipLo); gapHi.SubOne();
+            gaps.push_back({cursor, gapHi});
+        }
+        if(intGreater(clipHi,cursor) || intEQ(clipHi,cursor)){
+            cursor.Set(&clipHi); cursor.AddOne();
+        }
+        if(intGreater(cursor,cand.hi)) break;   // fully covered to the end already
+    }
+    if(intLE(cursor,cand.hi)) gaps.push_back({cursor, cand.hi});
+    return gaps;
 }
 
 struct ThreadRange { std::string startHex,endHex; };
@@ -595,8 +681,8 @@ int main(int argc, char* argv[])
     bool randomJumpMode = false;
     unsigned long long jumpAfterCount = 0ULL;
 
-    size_t prefixLen = DEFAULT_PREFIX_LEN;   // -c
     int    maxRun    = DEFAULT_MAX_RUN;      // -x (0 = filter off)
+    unsigned long long scanKeys = DEFAULT_SCAN_KEYS; // -k
 
     std::string targetAddress, rangeStr;
     std::vector<uint8_t> targetHash160;
@@ -636,14 +722,13 @@ int main(int argc, char* argv[])
                 std::cerr<<"--public-deny must be 1-64\n"; return 1;
             }
         }
-        else if(!std::strcmp(argv[i],"-c") && i+1<argc){
-            int v=std::stoi(argv[++i]);
-            if(v<1||v>63){ std::cerr<<"-c must be 1-63\n"; return 1; }
-            prefixLen=(size_t)v;
-        }
         else if(!std::strcmp(argv[i],"-x") && i+1<argc){
             maxRun=std::stoi(argv[++i]);
             if(maxRun!=0 && maxRun<2){ std::cerr<<"-x must be 0 (off) or >= 2\n"; return 1; }
+        }
+        else if(!std::strcmp(argv[i],"-k") && i+1<argc){
+            scanKeys=std::stoull(argv[++i]);
+            if(scanKeys==0){ std::cerr<<"-k must be >= 1\n"; return 1; }
         }
         else if(!std::strcmp(argv[i],"-R") && i+1<argc){
             double m_count = std::stod(argv[++i]);
@@ -681,60 +766,74 @@ int main(int argc, char* argv[])
     const std::string outerStart=rangeStr.substr(0,colon);
     const std::string outerEnd  =rangeStr.substr(colon+1);
 
-    if(outerStart.size()!=outerEnd.size() || outerStart.size()<=prefixLen){
-        std::cerr<<"Range start/end must have the same length and more than "
-                 <<prefixLen<<" hex characters (-c "<<prefixLen<<")\n";
+    if(outerStart.size()!=outerEnd.size()){
+        std::cerr<<"Range start/end must have the same number of hex characters\n";
         return 1;
     }
-    const size_t tailLen = outerStart.size() - prefixLen;
-    if(tailLen>10)
-        std::cerr<<"Warning: tail is "<<tailLen<<" hex chars -> 16^"<<tailLen
-                 <<" keys per prefix; one scan may take very long. Raise -c.\n";
-    {
-        const std::string s=toLowerStr(outerStart), e=toLowerStr(outerEnd);
-        if(s>e){ std::cerr<<"Range start > end\n"; return 1; }
+    if(outerStart.empty() || outerStart.size()>64){
+        std::cerr<<"Range must be 1-64 hex characters\n"; return 1;
     }
+    {
+        const std::string s_=toLowerStr(outerStart), e_=toLowerStr(outerEnd);
+        if(s_>e_){ std::cerr<<"Range start > end\n"; return 1; }
+    }
+    const size_t hexWidth = outerStart.size();
+    const Int rangeLo = hexToInt(toLowerStr(outerStart));
+    const Int rangeHi = hexToInt(toLowerStr(outerEnd));
 
-    // prefix space = top prefixLen hex chars of start .. end
-    const Int prefixLo = hexToInt(toLowerStr(outerStart).substr(0,prefixLen));
-    const Int prefixHi = hexToInt(toLowerStr(outerEnd).substr(0,prefixLen));
-    Int prefixSpan; prefixSpan.Sub((Int*)&prefixHi,(Int*)&prefixLo);
-    { Int one; one.SetInt32(1); prefixSpan.Add(&one); }
-
-    // seed the project's random generator once
-    rseed( (unsigned long)(std::chrono::high_resolution_clock::now().time_since_epoch().count()
-                           ^ (unsigned long)std::random_device{}()) );
-
-    // used-prefix file: <startrange>-<endrange>.txt (names exactly as typed after -r)
-    UsedPrefixFile usedFile(outerStart + "-" + outerEnd + ".txt");
+    // seed the project's random generator once, with a fixed static seed.
+    // This is the ONLY rseed() call in the program: nothing may reseed later
+    // (the generator in Random.cpp is one global state shared by all threads).
+    rseed(KD_FIXED_SEED);
 
     Secp256K1 secp; secp.Init();
     Int i512; i512.SetInt32(510);
     Point big512G=secp.ComputePublicKey(&i512);
 
-    for(;;){   // ---- one iteration = one random prefix / one sub-range scan ----
+    const std::string scannedFile = scannedRangesFilePath(outerStart, outerEnd);
+    unsigned long long fullyCoveredStreak = 0;
 
-    std::string prefix;
+    for(;;){   // ---- one iteration = one random start number / one 80M-key scan ----
+
+    // 1) draw a full random hex number (CSPRNG) inside [start, end]
+    // 2) -x rule: if it has MAX_RUN+ identical hex chars in a row, throw it away and draw again
+    HexRange candRange;
     {
         unsigned long long rejects = 0;
+        Int cand;
+        std::string candHex;
         for(;;){
-            usedFile.refresh();
-            prefix = randomPrefix(prefixLo, prefixHi, prefixSpan, prefixLen);
-            if(!(maxRun>0 && hasRepeatRun(prefix, maxRun)) && !usedFile.contains(prefix)) break;
+            cand    = randomInRange(rangeLo, rangeHi);
+            candHex = hexPadded(cand, hexWidth);
+            if(!(maxRun>0 && hasRepeatRun(candHex, maxRun))) break;
             if(++rejects >= MAX_REJECTS){
-                std::cout<<"\n\nGave up after "<<MAX_REJECTS<<" rejected prefixes ("
-                         <<usedFile.size()<<" used). Prefix space probably exhausted.\n";
+                std::cout<<"\n\nGave up after "<<MAX_REJECTS<<" numbers rejected by -x "<<maxRun
+                         <<". The -x rule is too strict for this range.\n";
                 return 0;
             }
         }
+        candRange.lo = cand;
+        Int last; last.Set(&cand);
+        last.Add((uint64_t)(scanKeys - 1));
+        if(intGreater(last, rangeHi)) last.Set((Int*)&rangeHi);   // never leave the range
+        candRange.hi = last;
     }
-    if(!usedFile.add(prefix)){
-        std::cerr<<"Cannot write "<<outerStart<<"-"<<outerEnd<<".txt\n";
-        return 1;
-    }
-    const std::string startHex = prefix + std::string(tailLen,'0');
-    const std::string endHex   = prefix + std::string(tailLen,'f');
 
+    // 3) check the drawn range against everything already scanned-with-nothing-
+    //    found, and scan only the part(s) that are not covered yet.
+    std::vector<HexRange> gaps = subtractCovered(candRange, loadScannedRanges(scannedFile));
+    if(gaps.empty()){
+        if(++fullyCoveredStreak % 50 == 0){
+            std::cout<<"\n"<<fullyCoveredStreak<<" draws in a row landed entirely inside "
+                     <<scannedFile<<" (nothing left to scan there).\n";
+        }
+        continue;   // draw a new random number
+    }
+    fullyCoveredStreak = 0;
+
+    for(const HexRange& gap : gaps){   // ---- scan each not-yet-covered piece of this draw ----
+    std::string startHex = hexPadded(gap.lo, hexWidth);
+    std::string endHex   = hexPadded(gap.hi, hexWidth);
 
         auto startBN=hexToBigNum(startHex), endBN=hexToBigNum(endHex);
 
@@ -800,19 +899,25 @@ int main(int argc, char* argv[])
                 rangeStartInt = hexToInt(g_threadRanges[tid].startHex);
                 rangeEndInt   = hexToInt(g_threadRanges[tid].endHex);
                 rangeSizeInt.Sub(&rangeEndInt, &rangeStartInt);
-                #pragma omp critical(random_seed)
-                {
-                    unsigned long seed = std::chrono::high_resolution_clock::now().time_since_epoch().count() ^ (tid + 1);
-                    rseed(seed);
-                }
+                // No per-thread reseed here: the generator is one global state, so
+                // reseeding from a thread would overwrite the fixed seed set in main.
             }
 
             Int priv = hexToInt(g_threadRanges[tid].startHex);
             const Int privEnd = hexToInt(g_threadRanges[tid].endHex);
             Point base=secp.ComputePublicKey(&priv);
 
+            // plus[i]/minus[i] hold +-i*G for i=1..POINTS_BATCH_SIZE-1, used below to
+            // reach base+i and base-i via the chord/slope formula. i=0 is deliberately
+            // left unset here: Secp256K1::ComputePublicKey(0) has no valid 0*G to return
+            // (GetByte() never finds a nonzero byte, so the function falls through to a
+            // leftover GTable "dummy" entry) and the chord formula itself has no slope
+            // for base+base or base+(-base) anyway. Offset 0 is just `base` and is
+            // injected directly into ptBatch below instead of going through either path
+            // -- see the "blind point" note at the two `for` loops further down.
             std::vector<Point> plus(POINTS_BATCH_SIZE), minus(POINTS_BATCH_SIZE);
-            for(int i=0;i<POINTS_BATCH_SIZE;++i){
+            plus[0]=base; minus[0]=base;
+            for(int i=1;i<POINTS_BATCH_SIZE;++i){
                 Int t; t.SetInt32(i);
                 Point p=secp.ComputePublicKey(&t);
                 plus[i]=p; p.y.ModNeg(); minus[i]=p;
@@ -868,12 +973,19 @@ int main(int argc, char* argv[])
                     }
                 }
 
+                // deltaX[0] = plus[0].x - base.x = 0 by construction (plus[0]==base).
+                // That is the "blind point" case the chord formula can't divide through;
+                // IntGroup::ModInv() now isolates it instead of letting it corrupt
+                // deltaX[1..255] (see IntGroup.cpp).
                 for(int i=0;i<POINTS_BATCH_SIZE;++i){
                     deltaX[i].ModSub(&plus[i].x,&base.x);
                 }
                 modGrp.Set(deltaX.data()); modGrp.ModInv();
 
-                for(int i=0;i<POINTS_BATCH_SIZE;++i){
+                // Offset 0 is base itself -- inject it directly rather than running it
+                // through the chord formula, which is undefined at deltaX==0.
+                ptBatch[0]=base;
+                for(int i=1;i<POINTS_BATCH_SIZE;++i){
                     Point r=base;
                     Int dY; dY.ModSub(&plus[i].y,&base.y);
                     Int k; k.ModMulK1(&dY,&deltaX[i]);
@@ -884,7 +996,9 @@ int main(int argc, char* argv[])
                     r.y.ModNeg(); r.y.ModAdd(&dx);
                     ptBatch[i]=r;
                 }
-                for(int i=0;i<POINTS_BATCH_SIZE;++i){
+                // minus[0] is also base (offset -0 == offset +0): same point, same fix.
+                ptBatch[POINTS_BATCH_SIZE]=base;
+                for(int i=1;i<POINTS_BATCH_SIZE;++i){
                     Point r=base;
                     Int dY; dY.ModSub(&minus[i].y,&base.y);
                     Int k; k.ModMulK1(&dY,&deltaX[i]);
@@ -1067,7 +1181,10 @@ int main(int argc, char* argv[])
         long double prog = matchFound ? (static_cast<long double>(globalChecked) / totalRangeLD * 100.0L) : 100.0L;
 
         printStats(numCPUs,targetAddress,targetHashHex,displayRange, mkeys,globalChecked,globalElapsed, g_progressSaveCount,prog, partialEnabled,g_candidatesFound, jumpEnabled,g_jumpsCount, randomJumpMode, g_randomJumps.load());
-        if(!matchFound) continue;   // nothing here -> next random prefix (step 1)
+        if(!matchFound){
+            appendScannedRange(scannedFile, startHex, endHex);
+            continue;   // scan the next not-yet-covered piece of this draw (if any), else draw a new number
+        }
 
         {
             std::ofstream ofs("foundkeys.txt", std::ios::app);
@@ -1089,6 +1206,7 @@ int main(int argc, char* argv[])
                  <<"P2PKH Address : "<<targetAddress<<"\n"
                  <<"Saved to foundkeys.txt\n";
         return 0;
+    }   // end for(gap : gaps)
     }   // end for(;;)
 
 }
