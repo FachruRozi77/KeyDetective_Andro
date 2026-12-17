@@ -3,13 +3,7 @@
 #include "Random.h"
 #include <string>
 #include <inttypes.h>
-#if defined(__aarch64__)
-  #define KD_ARM64 1
-  // No x86 intrinsics on ARM. Int/IntMod only need portable 64x64->128 helpers,
-  // which are provided below. NEON is used only in the SHA256/RIPEMD160 code.
-#else
-  #include <immintrin.h>
-#endif
+#include <immintrin.h>
 
 // We need 1 extra block for Knuth div algorithm , Montgomery multiplication and ModInv
 #define BISIZE 256
@@ -200,78 +194,7 @@ private:
 
 // Inline routines
 
-#if defined(KD_ARM64)
-
-// ---------------------------------------------------------------------------
-// AArch64 (ARMv8-A) replacements for the x86 intrinsics / inline asm used by
-// VanitySearch's Int class. Works with GCC and Clang (Linux, Android/Termux,
-// macOS Apple Silicon). All carry chains map to ADDS/ADCS/SBCS, 64x64->128
-// multiplies map to MUL + UMULH.
-// ---------------------------------------------------------------------------
-
-inline uint64_t _umul128(uint64_t a, uint64_t b, uint64_t *h)
-{
-  unsigned __int128 p = (unsigned __int128)a * b;
-  *h = (uint64_t)(p >> 64);
-  return (uint64_t)p;
-}
-
-inline int64_t _mul128(int64_t a, int64_t b, int64_t *h)
-{
-  __int128 p = (__int128)a * b;
-  *h = (int64_t)(p >> 64);
-  return (int64_t)p;
-}
-
-// Caller guarantees hi < d (quotient fits in 64 bits), same contract as x86 DIV.
-static inline uint64_t _udiv128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *r)
-{
-  unsigned __int128 n = ((unsigned __int128)hi << 64) | lo;
-  *r = (uint64_t)(n % d);
-  return (uint64_t)(n / d);
-}
-
-// Virtual counter, not a CPU cycle counter (ARM has no unprivileged cycle counter).
-// Only used by Int::Check() for the "cycles" printout.
-static uint64_t inline my_rdtsc() {
-  uint64_t v;
-  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
-  return v;
-}
-
-// Branch-free funnel shifts, valid for n in [0,63] (the x86 macros were UB for n==0)
-#define __shiftright128(a,b,n) (((a)>>(n))|(((b)<<1)<<(63-(n))))
-#define __shiftleft128(a,b,n)  (((b)<<(n))|(((a)>>1)>>(63-(n))))
-
-#if defined(__clang__)
-static inline unsigned char _addcarry_u64(unsigned char c, uint64_t a, uint64_t b, uint64_t *d) {
-  unsigned long long co;
-  *d = __builtin_addcll(a, b, c, &co);
-  return (unsigned char)co;
-}
-static inline unsigned char _subborrow_u64(unsigned char c, uint64_t a, uint64_t b, uint64_t *d) {
-  unsigned long long bo;
-  *d = __builtin_subcll(a, b, c, &bo);
-  return (unsigned char)bo;
-}
-#else
-static inline unsigned char _addcarry_u64(unsigned char c, uint64_t a, uint64_t b, uint64_t *d) {
-  unsigned __int128 t = (unsigned __int128)a + b + c;
-  *d = (uint64_t)t;
-  return (unsigned char)(t >> 64);
-}
-static inline unsigned char _subborrow_u64(unsigned char c, uint64_t a, uint64_t b, uint64_t *d) {
-  unsigned __int128 t = (unsigned __int128)a - b - c;
-  *d = (uint64_t)t;
-  return (unsigned char)((t >> 64) & 1);
-}
-#endif
-
-#define _byteswap_uint64 __builtin_bswap64
-#define LZC(x) __builtin_clzll(x)
-#define TZC(x) __builtin_ctzll(x)
-
-#elif !defined(WIN64)
+#ifndef WIN64
 
 // Missing intrinsics
 inline uint64_t _umul128(uint64_t a, uint64_t b, uint64_t *h)

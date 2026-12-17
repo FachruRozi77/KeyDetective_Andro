@@ -47,6 +47,17 @@ bool Point::isZero() {
 
 void Point::Reduce() {
 
+  if (z.IsZero()) {
+    // Point at infinity: nothing to normalise to affine coordinates.
+    // ModInv() on 0 is defined to return 0 by this library's own
+    // convention, which would silently turn this into the bogus affine
+    // point (0,0) instead of leaving infinity recognisable. Guard it
+    // explicitly instead of relying on that convention here.
+    x.SetInt32(0);
+    y.SetInt32(0);
+    return;
+  }
+
   Int i(&z);
   i.ModInv();
   x.ModMul(&x,&i);

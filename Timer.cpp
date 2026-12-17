@@ -17,9 +17,6 @@
 
 #include "Timer.h"
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cerrno>
 
 static const char *prefix[] = { "","Kilo","Mega","Giga","Tera","Peta","Hexa" };
 

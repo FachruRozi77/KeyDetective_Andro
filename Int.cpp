@@ -19,13 +19,8 @@
 #include "IntGroup.h"
 #include <string.h>
 #include <math.h>
+#include <emmintrin.h>
 #include "Timer.h"
-
-#if defined(WIN64)
-  #define KD_RDTSC() __rdtsc()
-#else
-  #define KD_RDTSC() my_rdtsc()   // x86: rdtsc, ARM64: cntvct_el0 (see Int.h)
-#endif
 
 #define MAX(x,y) (((x)>(y))?(x):(y))
 #define MIN(x,y) (((x)<(y))?(x):(y))
@@ -1009,12 +1004,38 @@ void Int::Rand(int nbit) {
 
 void Int::Rand(Int *randMax) {
 
+  // Uniform in [0, randMax) via rejection sampling.
+  //
+  // The previous implementation drew a b-bit value r (b = bit length of
+  // randMax) and returned r mod randMax directly. Since randMax is almost
+  // never an exact power of two, that silently favours the low residues:
+  // for a randMax just above 2^(b-1), nearly every value in [0, randMax)
+  // can come out roughly twice as often as the rest. Rejecting draws that
+  // fall in the leftover (non-multiple) tail removes that bias entirely.
+  if (randMax->IsZero() || randMax->IsNegative()) {
+    CLEAR();
+    return;
+  }
+
   int b = randMax->GetBitLength();
+
+  // limit = largest multiple of randMax that fits in b bits
+  //       = floor(2^b / randMax) * randMax
+  Int twoPowB; twoPowB.SetInt32(1); twoPowB.ShiftL(b);
+  Int k(&twoPowB);
+  Int unusedRem;
+  k.Div(randMax, &unusedRem);
+  Int limit;
+  limit.Mult(&k, randMax);
+
   Int r;
-  r.Rand(b);
+  do {
+    r.Rand(b);
+  } while (r.IsGreaterOrEqual(&limit));
+
   Int q(&r);
   Int rem;
-  q.Div(randMax,&rem);
+  q.Div(randMax, &rem);
   Set(&rem);
 
 }
@@ -1647,12 +1668,12 @@ void Int::Check() {
   a.Rand(pSize);
   b.Rand(pSize-64);
   t0 = Timer::get_tick();
-  uint64_t c0 = KD_RDTSC();
+  uint64_t c0 = __rdtsc();
   for (int i = 0; i < 400000; i++) {
     a.Add(&b);
     a.ModInv();
   }
-  uint64_t c1 = KD_RDTSC();
+  uint64_t c1 = __rdtsc();
   t1 = Timer::get_tick();
 
   printf("ModInv() Results OK : ");

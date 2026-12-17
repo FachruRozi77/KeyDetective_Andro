@@ -222,6 +222,17 @@ Point Secp256K1::ComputePublicKey(Int *privKey) {
     if(b)
       break;
   }
+
+  if (i == 32) {
+    // privKey == 0: there is no public key. Previously this fell through to
+    // GTable[256*32 + (0-1)] = GTable[8191], the "dummy" entry Init() leaves
+    // at the end of the last row (actually 2^256 mod n * G, not 0*G) -
+    // silently returning a bogus but valid-looking point instead of the
+    // point at infinity. Return the same (0,0,0) representation Clear()
+    // and the infinity branch of Add() already use for this case.
+    return Q;
+  }
+
   Q = GTable[256 * i + (b-1)];
   i++;
 

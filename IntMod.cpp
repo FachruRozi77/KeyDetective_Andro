@@ -16,6 +16,7 @@
 */
 
 #include "Int.h"
+#include <emmintrin.h>
 #include <string.h>
 #include <iostream>
 
@@ -34,7 +35,7 @@ static uint64_t MM64;     // 64bits lsb negative inverse of P
 
 extern Int _ONE;
 
-#if defined(BMI2) && !defined(KD_ARM64)
+#ifdef BMI2
 #  undef _addcarry_u64
 #  define _addcarry_u64(c_in, x, y, pz) _addcarryx_u64((c_in), (x), (y), (pz))
 
@@ -242,50 +243,6 @@ void Int::DivStep62(Int* u,Int* v,int64_t* eta,int* pos,int64_t* uu,int64_t* uv,
 
   bitCount = 62;
 
-#if defined(KD_ARM64)
-
-  // Scalar version of the 2x2 transition matrix (no SSE2 on ARM).
-  // u' = (uu*u + uv*v), v' = (vu*u + vv*v): the 4 coefficients live in plain
-  // 64-bit registers. On AArch64 this beats going through NEON lanes because
-  // every iteration needs a GPR->vector move for the shift count.
-  uint64_t cuu = 1, cuv = 0, cvu = 0, cvv = 1;
-  uint64_t tmp;
-
-  while(true) {
-
-    // Use a sentinel bit to count zeros only up to bitCount
-    uint64_t zeros = TZC(v0 | 1ULL << bitCount);
-    vh >>= zeros;
-    v0 >>= zeros;
-    cuu <<= zeros;
-    cuv <<= zeros;
-    bitCount -= (int)zeros;
-
-    if(bitCount <= 0) {
-      break;
-    }
-
-    if( vh < uh ) {
-      SWAP(w,uh,vh);
-      SWAP(x,u0,v0);
-      SWAP(tmp,cuu,cvu);
-      SWAP(tmp,cuv,cvv);
-    }
-
-    vh -= uh;
-    v0 -= u0;
-    cvu -= cuu;
-    cvv -= cuv;
-
-  }
-
-  *uu = (int64_t)cuu;
-  *uv = (int64_t)cuv;
-  *vu = (int64_t)cvu;
-  *vv = (int64_t)cvv;
-
-#else  // x86 (SSE2) - unchanged from the original
-
   __m128i _u;
   __m128i _v;
   __m128i _t;
@@ -339,7 +296,6 @@ void Int::DivStep62(Int* u,Int* v,int64_t* eta,int* pos,int64_t* uu,int64_t* uv,
   *vv = ((int64_t *)&_v)[1];
 #endif
 
-#endif // KD_ARM64
 #endif
 
 #if 0

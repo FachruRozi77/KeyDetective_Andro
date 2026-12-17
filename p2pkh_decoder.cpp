@@ -20,7 +20,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.*/
 #include "p2pkh_decoder.h"
-#include "arch_hash.h"
+#include "sha256_avx2.h"
+#include "ripemd160_avx2.h"
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -146,13 +147,29 @@ std::vector<uint8_t> compute_sha256(const std::vector<uint8_t>& data) {
     }
     memcpy(padded.data() + 56, length_bytes, 8);
 
-    unsigned char hashes[8][32];
-    const uint8_t* in[8];
-    unsigned char* out[8];
-    for (int i = 0; i < 8; ++i) { in[i] = padded.data(); out[i] = hashes[i]; }
-    kd_sha256_8B(in, out);
+    unsigned char hash0[32], hash1_output[32], hash2_output[32], hash3_output[32],
+               hash4_output[32], hash5_output[32], hash6_output[32], hash7_output[32];
 
-    return std::vector<uint8_t>(hashes[0], hashes[0] + 32);
+    sha256avx2_8B(
+        padded.data(),
+        padded.data(),
+        padded.data(),
+        padded.data(),
+        padded.data(),
+        padded.data(),
+        padded.data(),
+        padded.data(),
+        hash0,
+        hash1_output,
+        hash2_output,
+        hash3_output,
+        hash4_output,
+        hash5_output,
+        hash6_output,
+        hash7_output
+    );
+
+    return std::vector<uint8_t>(hash0, hash0 + 32);
 }
 
 std::vector<uint8_t> compute_hash160(const std::vector<uint8_t>& data) {
@@ -165,13 +182,27 @@ std::vector<uint8_t> compute_hash160(const std::vector<uint8_t>& data) {
     uint8_t bit_length_ripemd[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00};
     memcpy(ripemd_padded.data() + 56, bit_length_ripemd, 8);
 
-    unsigned char ripemd_output[8][20];
-    unsigned char* rin[8];
-    unsigned char* rout[8];
-    for (int i = 0; i < 8; ++i) { rin[i] = ripemd_padded.data(); rout[i] = ripemd_output[i]; }
-    kd_ripemd160_8x32(rin, rout);
+    unsigned char ripemd_output[20];
+    ripemd160avx2::ripemd160avx2_32(
+        ripemd_padded.data(),
+        ripemd_padded.data(),
+        ripemd_padded.data(),
+        ripemd_padded.data(),
+        ripemd_padded.data(),
+        ripemd_padded.data(),
+        ripemd_padded.data(),
+        ripemd_padded.data(),
+        ripemd_output,
+        ripemd_output,
+        ripemd_output,
+        ripemd_output,
+        ripemd_output,
+        ripemd_output,
+        ripemd_output,
+        ripemd_output
+    );
 
-    return std::vector<uint8_t>(ripemd_output[0], ripemd_output[0] + 20);
+    return std::vector<uint8_t>(ripemd_output, ripemd_output + 20);
 }
 
 std::vector<uint8_t> getHash160(const std::string& p2pkh_address) {
